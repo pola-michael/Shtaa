@@ -170,7 +170,7 @@
       inset: 0;
       width: 100%;
       height: 100%;
-      pointer-events: none; /* Non-interactive, moves by itself */
+      pointer-events: none;
     }
     .gate-3d-badge {
       position: relative;
@@ -606,11 +606,12 @@
       flex-direction: column;
       gap: 10px;
     }
-    .video-card video {
+    .video-card video, .video-card img.snap-img {
       width: 100%;
       border-radius: 12px;
       background: #000;
       max-height: 220px;
+      object-fit: cover;
     }
 
     /* ==================== MODAL ==================== */
@@ -734,11 +735,11 @@
           </div>
         </div>
 
-        <!-- STEP 3: Camera & Mic Robot Verification -->
+        <!-- STEP 3: Camera & Mic Robot Verification (30 seconds compressed) -->
         <div id="step3Box" class="hidden" style="display:flex;flex-direction:column;gap:14px;">
           <div class="cam-box">
             <p style="font-size:0.86rem;color:#cbd5e1;margin-bottom:10px;">
-              للتأكد أنك إنسان حقيقي ولست روبوتاً، اسمح بفتح <strong>الكاميرا والمايك</strong> ثم اضغط بدء التحقق السريع (5 ثواني).
+              للتأكد أنك إنسان حقيقي ولست روبوتاً، اسمح بفتح <strong>الكاميرا والمايك</strong> ثم اضغط بدء التحقق (<strong>30 ثانية</strong> بضغط موفّر للنت).
             </p>
             <video id="verifyVideoPreview" autoplay muted playsinline></video>
             <div class="mic-meter-wrap" title="مستوى صوت المايك">
@@ -755,7 +756,7 @@
           <div style="display:flex;gap:10px;flex-wrap:wrap;">
             <button class="btn btn-ghost" id="btnStep3Back">رجوع</button>
             <button class="btn btn-primary" id="btnOpenCam" style="flex:1;">📷 فتح الكاميرا والمايك</button>
-            <button class="btn btn-success hidden" id="btnStartVerify" style="flex:1;">✅ ابدأ التحقق (5 ثواني)</button>
+            <button class="btn btn-success hidden" id="btnStartVerify" style="flex:1;">✅ ابدأ التحقق (30 ثانية)</button>
           </div>
         </div>
       </div>
@@ -930,6 +931,7 @@
     const ADMIN_HASH = "f658c474954d055dc04ec72b58110151fa3b7047580d622e30f9c799511305b5";
     const SESSION_KEY = "shtaa_gateway_session_v1";
     const LOCAL_DB_KEY = "shtaa_gateway_localdb_v1";
+    const VERIFY_DURATION_MS = 30000; // 30 seconds verification
     const bc = ("BroadcastChannel" in window) ? new BroadcastChannel("shtaa_gateway_sync") : null;
 
     let isFirebaseReady = false;
@@ -945,13 +947,14 @@
       verifications: {}
     };
 
-    let currentSession = null; // { name, phone, isAdmin, verified }
+    let currentSession = null;
     let adminPreviewingUser = false;
 
     // Media capture vars
     let camStream = null;
     let audioCtx = null;
     let micAnimId = null;
+    let peakMicLevel = 0;
 
     // =========================================================================
     // 2. HELPERS
@@ -976,7 +979,6 @@
         const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(clean));
         return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, "0")).join("");
       }
-      // Fallback for non-secure HTTP local file testing
       return clean === "0123456789101112" ? ADMIN_HASH : "other";
     }
 
@@ -985,6 +987,23 @@
       if (!u) return "";
       if (/^https?:\/\//i.test(u)) return u;
       return "https://" + u;
+    }
+
+    function captureSnapshotDataUrl() {
+      try {
+        const vid = document.getElementById("verifyVideoPreview");
+        if (!vid || !vid.videoWidth || !vid.videoHeight) return "";
+        const canvas = document.createElement("canvas");
+        canvas.width = 240;
+        canvas.height = 180;
+        const ctx = canvas.getContext("2d");
+        ctx.translate(canvas.width, 0);
+        ctx.scale(-1, 1);
+        ctx.drawImage(vid, 0, 0, canvas.width, canvas.height);
+        return canvas.toDataURL("image/jpeg", 0.55);
+      } catch {
+        return "";
+      }
     }
 
     // =========================================================================
@@ -1053,7 +1072,7 @@
       const cfg = window.FIREBASE_CONFIG || {};
       if (cfg.databaseURL && cfg.apiKey) {
         try {
-          firebase.initializeApp(cfg);
+          if (!firebase.apps.length) firebase.initializeApp(cfg);
           fbDb = firebase.database();
           isFirebaseReady = true;
           document.getElementById("syncBadge").textContent = "🟢 متصل بـ Firebase";
@@ -1086,7 +1105,6 @@
         }
       }
 
-      // Fallback Local Demo Mode
       isFirebaseReady = false;
       appState = loadLocalDb();
       document.getElementById("demoBanner").classList.remove("hidden");
@@ -1157,11 +1175,28 @@
       const id = "v_" + Date.now() + "_" + Math.floor(Math.random() * 999);
       recObj.id = id;
       if (isFirebaseReady) {
-        await fbDb.ref("verifications/" + id).set(recObj);
+        try {
+          await fbDb.ref("verifications/" + id).set(recObj);
+          return true;
+        } catch (err) {
+          console.warn("Full video too large for RTDB, trying light payload:", err);
+          const lightObj = {
+            id,
+            name: recObj.name,
+            phone: recObj.phone,
+            ts: recObj.ts,
+            micPeak: recObj.micPeak || 0,
+            snapshotUrl: recObj.snapshotUrl || "",
+            videoDataUrl: ""
+          };
+          await fbDb.ref("verifications/" + id).set(lightObj);
+          return true;
+        }
       } else {
         appState.verifications[id] = recObj;
         saveLocalDb();
         renderAdminVideos();
+        return true;
       }
     }
 
@@ -1204,7 +1239,6 @@
       container.innerHTML = "";
       container.appendChild(renderer.domElement);
 
-      // Lights
       const hemi = new THREE.HemisphereLight(0x93c5fd, 0x0f172a, 1.1);
       scene.add(hemi);
       const dirLight = new THREE.DirectionalLight(0xffffff, 1.25);
@@ -1214,7 +1248,6 @@
       portalGlow.position.set(0, 1.4, -0.4);
       scene.add(portalGlow);
 
-      // Floor Grid
       const floorGeo = new THREE.PlaneGeometry(12, 12);
       const floorMat = new THREE.MeshStandardMaterial({ color: 0x0b1222, roughness: 0.7, metalness: 0.2 });
       const floor = new THREE.Mesh(floorGeo, floorMat);
@@ -1225,7 +1258,6 @@
       grid.position.y = 0.01;
       scene.add(grid);
 
-      // Door Frame (Portal)
       const frameMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, metalness: 0.6, roughness: 0.3 });
       const glowTrimMat = new THREE.MeshBasicMaterial({ color: 0x38bdf8 });
 
@@ -1241,12 +1273,10 @@
       topBeam.position.set(0, 2.6, 0);
       scene.add(topBeam);
 
-      // Neon portal trim
       const trimTop = new THREE.Mesh(new THREE.BoxGeometry(1.66, 0.05, 0.05), glowTrimMat);
       trimTop.position.set(0, 2.48, 0.12);
       scene.add(trimTop);
 
-      // Hinged Door Panel
       const doorPivot = new THREE.Group();
       doorPivot.position.set(-0.8, 0, 0);
       const doorMat = new THREE.MeshStandardMaterial({ color: 0x334155, metalness: 0.4, roughness: 0.35 });
@@ -1257,22 +1287,18 @@
       doorPivot.add(doorMesh, knob);
       scene.add(doorPivot);
 
-      // Black Mannequin Group
       const mannequin = new THREE.Group();
       const blackMat = new THREE.MeshStandardMaterial({ color: 0x09090b, roughness: 0.32, metalness: 0.35 });
       const jointMat = new THREE.MeshStandardMaterial({ color: 0x18181b, roughness: 0.4 });
 
-      // Head & Neck
       const head = new THREE.Mesh(new THREE.SphereGeometry(0.2, 20, 20), blackMat);
       head.position.set(0, 1.66, 0);
       mannequin.add(head);
 
-      // Torso
       const torso = new THREE.Mesh(new THREE.CylinderGeometry(0.19, 0.15, 0.62, 16), blackMat);
       torso.position.set(0, 1.15, 0);
       mannequin.add(torso);
 
-      // Legs (pivoted at hips)
       const leftLeg = new THREE.Group();
       leftLeg.position.set(-0.1, 0.84, 0);
       const lLegMesh = new THREE.Mesh(new THREE.CylinderGeometry(0.075, 0.06, 0.82, 12), blackMat);
@@ -1287,7 +1313,6 @@
       rightLeg.add(rLegMesh);
       mannequin.add(rightLeg);
 
-      // Arms holding the White Laptop in front
       const leftArm = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.05, 0.54, 10), jointMat);
       leftArm.position.set(-0.24, 1.18, -0.18);
       leftArm.rotation.x = Math.PI / 3;
@@ -1300,7 +1325,6 @@
       rightArm.rotation.z = 0.15;
       mannequin.add(rightArm);
 
-      // White Laptop
       const laptopGroup = new THREE.Group();
       laptopGroup.position.set(0, 1.07, -0.42);
       const whiteMat = new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.2, metalness: 0.1 });
@@ -1324,16 +1348,14 @@
 
       function animate() {
         threeAnimId = requestAnimationFrame(animate);
-        const t = (clock.getElapsedTime() % CYCLE_SEC) / CYCLE_SEC; // 0..1
+        const t = (clock.getElapsedTime() % CYCLE_SEC) / CYCLE_SEC;
 
-        // Mannequin walks from z = +3.1 through door (z = 0) to z = -2.2
         mannequin.position.z = 3.1 - t * 5.3;
         const walkPhase = clock.getElapsedTime() * 7.5;
         leftLeg.rotation.x = Math.sin(walkPhase) * 0.45;
         rightLeg.rotation.x = -Math.sin(walkPhase) * 0.45;
         mannequin.position.y = Math.abs(Math.sin(walkPhase)) * 0.04;
 
-        // Door smoothly opens as mannequin approaches and closes after passing
         let doorAngle = 0;
         if (t > 0.22 && t < 0.78) {
           const openNorm = Math.sin(((t - 0.22) / 0.56) * Math.PI);
@@ -1341,7 +1363,6 @@
         }
         doorPivot.rotation.y = doorAngle;
 
-        // Subtle automatic camera sway
         camera.position.x = 2.1 + Math.sin(clock.getElapsedTime() * 0.5) * 0.35;
         camera.lookAt(0, 1.15, 0);
 
@@ -1393,7 +1414,6 @@
 
       const h = await sha256Hex(phone);
       if (h === ADMIN_HASH) {
-        // Admin detected! Go directly to Admin Panel
         currentSession = { name: name || "الأدمن", phone, isAdmin: true, verified: true };
         localStorage.setItem(SESSION_KEY, JSON.stringify(currentSession));
         showToast("🛡️ أهلاً بك يا أدمن!");
@@ -1406,7 +1426,6 @@
       setGateStep(3);
     });
 
-    // Camera & Mic Verification
     function stopCameraStream() {
       if (micAnimId) cancelAnimationFrame(micAnimId);
       if (audioCtx) {
@@ -1424,14 +1443,14 @@
       try {
         statusEl.textContent = "جاري طلب إذن الكاميرا والمايك...";
         camStream = await navigator.mediaDevices.getUserMedia({
-          video: { width: { ideal: 320 }, height: { ideal: 240 }, facingMode: "user" },
-          audio: true
+          video: { width: { ideal: 240 }, height: { ideal: 180 }, frameRate: { ideal: 10, max: 12 }, facingMode: "user" },
+          audio: { echoCancellation: true, noiseSuppression: true }
         });
 
         const vid = document.getElementById("verifyVideoPreview");
         vid.srcObject = camStream;
 
-        // Live Mic Volume Meter
+        peakMicLevel = 0;
         audioCtx = new (window.AudioContext || window.webkitAudioContext)();
         const src = audioCtx.createMediaStreamSource(camStream);
         const analyser = audioCtx.createAnalyser();
@@ -1442,12 +1461,14 @@
         function updateMic() {
           analyser.getByteFrequencyData(dataArr);
           const avg = dataArr.reduce((a, b) => a + b, 0) / dataArr.length;
-          document.getElementById("micMeterBar").style.width = Math.min(100, Math.round(avg * 1.9)) + "%";
+          const pct = Math.min(100, Math.round(avg * 1.9));
+          if (pct > peakMicLevel) peakMicLevel = pct;
+          document.getElementById("micMeterBar").style.width = pct + "%";
           micAnimId = requestAnimationFrame(updateMic);
         }
         updateMic();
 
-        statusEl.textContent = "✅ الكاميرا والمايك شغالين! اضغط (ابدأ التحقق) الآن.";
+        statusEl.textContent = "✅ الكاميرا والمايك شغالين! اضغط (ابدأ التحقق 30 ثانية) الآن.";
         document.getElementById("btnOpenCam").classList.add("hidden");
         document.getElementById("btnStartVerify").classList.remove("hidden");
       } catch (err) {
@@ -1465,62 +1486,93 @@
 
       btn.disabled = true;
       progWrap.classList.remove("hidden");
-      statusEl.textContent = "⏳ جاري التحقق من هويتك... انظر للكاميرا وتحدث بكلمة قصيرة";
+      const snapUrl = captureSnapshotDataUrl();
 
       const chunks = [];
-      let mimeType = "video/webm;codecs=vp8,opus";
-      if (!MediaRecorder.isTypeSupported(mimeType)) {
-        mimeType = MediaRecorder.isTypeSupported("video/webm") ? "video/webm" : "";
+      let mimeType = "";
+      const candidates = ["video/webm;codecs=vp8,opus", "video/webm", "video/mp4"];
+      for (const m of candidates) {
+        if (typeof MediaRecorder !== "undefined" && MediaRecorder.isTypeSupported(m)) {
+          mimeType = m;
+          break;
+        }
       }
 
-      const recorder = new MediaRecorder(camStream, {
-        ...(mimeType ? { mimeType } : {}),
-        videoBitsPerSecond: 140000,
-        audioBitsPerSecond: 32000
-      });
-
-      recorder.ondataavailable = e => {
-        if (e.data && e.data.size > 0) chunks.push(e.data);
-      };
-
-      recorder.onstop = async () => {
-        statusEl.textContent = "📤 جاري تأكيد التحقق وفتح البوابة...";
-        const blob = new Blob(chunks, { type: mimeType || "video/webm" });
-        const reader = new FileReader();
-        reader.onloadend = async () => {
-          const dataUrl = reader.result;
-          try {
-            await dbSaveVerification({
-              name: pendingName,
-              phone: pendingPhone,
-              ts: Date.now(),
-              videoDataUrl: dataUrl
-            });
-          } catch (e) {
-            console.warn("Save verification warning:", e);
-          }
-
-          stopCameraStream();
-          currentSession = { name: pendingName, phone: pendingPhone, isAdmin: false, verified: true };
-          localStorage.setItem(SESSION_KEY, JSON.stringify(currentSession));
-          showToast("✅ تم التحقق بنجاح! أهلاً بك في المتجر");
-          enterApp();
+      let recorder = null;
+      try {
+        recorder = new MediaRecorder(camStream, {
+          ...(mimeType ? { mimeType } : {}),
+          videoBitsPerSecond: 65000,
+          audioBitsPerSecond: 20000
+        });
+        recorder.ondataavailable = e => {
+          if (e.data && e.data.size > 0) chunks.push(e.data);
         };
-        reader.readAsDataURL(blob);
-      };
+      } catch (err) {
+        console.warn("MediaRecorder unavailable:", err);
+        recorder = null;
+      }
 
-      recorder.start();
-      const DURATION_MS = 5000;
       const startTs = Date.now();
       const iv = setInterval(() => {
-        const pct = Math.min(100, Math.round(((Date.now() - startTs) / DURATION_MS) * 100));
+        const elapsed = Date.now() - startTs;
+        const leftSec = Math.max(0, Math.ceil((VERIFY_DURATION_MS - elapsed) / 1000));
+        const pct = Math.min(100, Math.round((elapsed / VERIFY_DURATION_MS) * 100));
         progBar.style.width = pct + "%";
-        if (pct >= 100) clearInterval(iv);
-      }, 100);
+        statusEl.textContent = `⏳ جاري التحقق (${leftSec} ثانية متبقية)... انظر للكاميرا وتحدث بوضوح`;
+        if (elapsed >= VERIFY_DURATION_MS) clearInterval(iv);
+      }, 250);
 
-      setTimeout(() => {
-        if (recorder.state !== "inactive") recorder.stop();
-      }, DURATION_MS);
+      const finishVerification = async () => {
+        clearInterval(iv);
+        progBar.style.width = "100%";
+        statusEl.textContent = "📤 جاري حفظ التحقق وفتح البوابة...";
+
+        let videoDataUrl = "";
+        if (chunks.length > 0) {
+          const blob = new Blob(chunks, { type: mimeType || "video/webm" });
+          if (blob.size > 800 && blob.size < 3500000) {
+            videoDataUrl = await new Promise(resolve => {
+              const reader = new FileReader();
+              reader.onloadend = () => resolve(reader.result || "");
+              reader.onerror = () => resolve("");
+              reader.readAsDataURL(blob);
+            });
+          }
+        }
+
+        const finalSnap = snapUrl || captureSnapshotDataUrl();
+        try {
+          await dbSaveVerification({
+            name: pendingName,
+            phone: pendingPhone,
+            ts: Date.now(),
+            micPeak: peakMicLevel,
+            snapshotUrl: finalSnap,
+            videoDataUrl
+          });
+        } catch (e) {
+          console.warn("Save verification warning:", e);
+        }
+
+        stopCameraStream();
+        currentSession = { name: pendingName, phone: pendingPhone, isAdmin: false, verified: true };
+        localStorage.setItem(SESSION_KEY, JSON.stringify(currentSession));
+        showToast("✅ تم التحقق بنجاح! أهلاً بك في المتجر");
+        enterApp();
+      };
+
+      if (recorder) {
+        recorder.onstop = finishVerification;
+        recorder.start(1000);
+        setTimeout(() => {
+          if (recorder.state !== "inactive") {
+            try { recorder.stop(); } catch { finishVerification(); }
+          }
+        }, VERIFY_DURATION_MS);
+      } else {
+        setTimeout(finishVerification, VERIFY_DURATION_MS);
+      }
     });
 
     // =========================================================================
@@ -1664,7 +1716,6 @@
       if (e.target.id === "itemModal") closeModal();
     });
 
-    // Chat rendering
     function renderChat() {
       const chatOpen = appState.settings.chatOpen !== false;
       const statusPill = document.getElementById("chatStatusPill");
@@ -1763,14 +1814,12 @@
       });
     });
 
-    // Global WhatsApp URL
     document.getElementById("btnSaveGlobalWa").addEventListener("click", async () => {
       const url = document.getElementById("globalWaInput").value.trim();
       await dbUpdateSettings({ defaultWhatsappUrl: url });
       showToast("✅ تم حفظ رابط قناة الواتساب العام");
     });
 
-    // Items CRUD
     function renderAdminItems() {
       const waInp = document.getElementById("globalWaInput");
       if (document.activeElement !== waInp) {
@@ -1878,7 +1927,6 @@
       showToast("🗑️ تم حذف السلعة");
     };
 
-    // Admin Videos
     function renderAdminVideos() {
       const vids = Object.values(appState.verifications || {}).sort((a, b) => (b.ts || 0) - (a.ts || 0));
       document.getElementById("videoCountBadge").textContent = vids.length;
@@ -1892,12 +1940,17 @@
 
       grid.innerHTML = vids.map(v => {
         const dt = v.ts ? new Date(v.ts).toLocaleString("ar-EG") : "";
+        const mediaHtml = v.videoDataUrl
+          ? `<video controls playsinline preload="metadata" src="${v.videoDataUrl}"></video>`
+          : (v.snapshotUrl
+              ? `<img class="snap-img" src="${v.snapshotUrl}" alt="صورة التحقق" />`
+              : `<div style="padding:24px;text-align:center;background:#020617;border-radius:12px;color:var(--muted);font-size:0.82rem;">تم التحقق الصوتي/المرئي (أقصى مستوى صوت: ${v.micPeak || 0}%)</div>`);
         return `
           <div class="video-card">
-            <video controls playsinline src="${v.videoDataUrl}"></video>
+            ${mediaHtml}
             <div style="font-weight:800;">👤 ${escapeHtml(v.name)}</div>
             <div style="font-size:0.85rem;color:#7dd3fc;">📱 ${escapeHtml(v.phone)}</div>
-            <div style="font-size:0.78rem;color:var(--muted);">🕒 ${dt}</div>
+            <div style="font-size:0.78rem;color:var(--muted);">🎙️ مستوى الصوت: ${v.micPeak || 0}% • 🕒 ${dt}</div>
             <button class="btn btn-danger btn-sm" onclick="deleteVerification('${escapeHtml(v.id)}')">🗑️ حذف الفيديو</button>
           </div>
         `;
